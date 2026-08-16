@@ -1,6 +1,11 @@
 // Package shard works one metric out on every shard at once and adds the shards up.
 //
-// One goroutine per shard keeps a wide scan quick.
+// One goroutine per shard keeps a wide scan quick. The counter the goroutines are
+// counted on has to be waited on before the result is read: each goroutine fills in
+// only its own place and nothing else holds the caller up, so a pass that reaches
+// the result without waiting reads places no shard has written yet. Raising the
+// counter before each goroutine is started and waiting the counter out once the
+// loop has finished is what makes the result whole.
 package shard
 
 import (
@@ -59,6 +64,10 @@ type Scan struct {
 }
 
 // Run works one metric out on every shard at once.
+//
+// Every goroutine writes only its own place in the result, and the counter is
+// waited out after the loop, so every place has been written by the time the
+// totals are added up.
 func (s *Service) Run(ctx context.Context, metricID string) (Scan, error) {
 	held, err := scope.Read(ctx)
 	if err != nil {
@@ -84,6 +93,7 @@ func (s *Service) Run(ctx context.Context, metricID string) (Scan, error) {
 			slices[at] = s.look(held, metric, sh)
 		}(i, sh)
 	}
+	wg.Wait()
 
 	out.Slices = slices
 	for _, one := range slices {
@@ -160,6 +170,9 @@ func (sc Scan) Balanced() bool {
 }
 
 // Named reports whether every shard in the result carries its identifier.
+//
+// A shard that came back with nothing at all still names itself; a blank name
+// means the caller read the result before the shard wrote it.
 func (sc Scan) Named() bool {
 	for _, one := range sc.Slices {
 		if one.ShardID == "" {
